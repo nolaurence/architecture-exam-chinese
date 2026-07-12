@@ -1,0 +1,94 @@
+:root {
+  --vp-c-brand-1: #b72f2a;
+  --vp-c-brand-2: #93241f;
+  --vp-c-brand-3: #7a1e1a;
+  --vp-c-brand-soft: rgba(183, 47, 42, 0.12);
+  --vp-font-family-base: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --vp-font-family-mono: "SFMono-Regular", Consolas, monospace;
+  --vp-layout-max-width: 1520px;
+}
+
+.VPNavBarTitle .title {
+  letter-spacing: 0;
+}
+
+.VPDoc .container {
+  max-width: 1320px;
+}
+
+.VPDoc .content-container {
+  max-width: 860px;
+}
+
+.vp-doc {
+  color: #252525;
+  font-size: 16px;
+  line-height: 1.9;
+}
+
+.dark .vp-doc {
+  color: #d9d9d9;
+}
+
+.vp-doc h1 {
+  font-size: 30px;
+  line-height: 1.35;
+  margin-bottom: 30px;
+}
+
+.vp-doc h2 {
+  border-bottom: 1px solid var(--vp-c-divider);
+  font-size: 23px;
+  padding-bottom: 8px;
+}
+
+.vp-doc h3 {
+  font-size: 18px;
+}
+
+.vp-doc p {
+  text-align: justify;
+}
+
+.vp-doc img {
+  max-height: 620px;
+  margin: 24px auto 10px;
+  object-fit: contain;
+}
+
+.vp-doc table {
+  display: table;
+  width: 100%;
+  font-size: 14px;
+}
+
+.vp-doc th,
+.vp-doc td {
+  min-width: 80px;
+}
+
+.chapter-meta {
+  color: var(--vp-c-text-2);
+  font-size: 14px;
+  margin: -18px 0 26px;
+}
+
+@media (max-width: 640px) {
+  .vp-doc {
+    font-size: 15px;
+    line-height: 1.8;
+  }
+
+  .vp-doc h1 {
+    font-size: 25px;
+  }
+
+  .vp-doc h2 {
+    font-size: 20px;
+  }
+
+  .vp-doc table {
+    display: block;
+    overflow-x: auto;
+  }
+}
