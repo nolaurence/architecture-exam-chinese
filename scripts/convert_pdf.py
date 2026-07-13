@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import shutil
 from dataclasses import dataclass
@@ -122,6 +123,31 @@ def markdown_figure_captions(markdown: str) -> set[str]:
         if match:
             captions.add(f"{match.group(1)}.{match.group(2)}")
     return captions
+
+
+def public_image_name(name: str) -> str:
+    """Use a URL-safe filename because hosting platforms may decode '+' in paths."""
+    _, marker, suffix = name.rpartition(".pdf-")
+    if marker:
+        return f"page-{suffix}"
+    if re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    return f"image-{digest}{Path(name).suffix.lower()}"
+
+
+def normalize_public_image_names(image_dir: Path) -> dict[str, str]:
+    renamed: dict[str, str] = {}
+    for image in sorted(image_dir.glob("*.png")):
+        target_name = public_image_name(image.name)
+        if target_name == image.name:
+            continue
+        target = image.with_name(target_name)
+        if target.exists():
+            raise RuntimeError(f"Image filename collision: {target_name}")
+        image.rename(target)
+        renamed[image.name] = target_name
+    return renamed
 
 
 def source_picture_boxes(
@@ -323,11 +349,16 @@ def clean_markdown(
             noise_names.add(image.name)
             image.unlink()
 
+    renamed_images = normalize_public_image_names(image_dir)
+
     def rewrite_image(match: re.Match[str]) -> str:
         name = Path(match.group(1)).name
-        if name in noise_names or not (image_dir / name).exists():
+        if name in noise_names:
             return ""
-        return f"![](/images/ch{chapter:02d}/{name})"
+        public_name = renamed_images.get(name, name)
+        if not (image_dir / public_name).exists():
+            return ""
+        return f"![](/images/ch{chapter:02d}/{public_name})"
 
     markdown = IMAGE_REFERENCE.sub(rewrite_image, markdown)
     markdown = re.sub(r"^# .*?$", f"# 第 {chapter} 小时 {title}", markdown, count=1, flags=re.MULTILINE)
