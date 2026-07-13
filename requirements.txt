@@ -1,2 +1,1 @@
 pymupdf4llm==1.28.0
-Pillow>=11,<13

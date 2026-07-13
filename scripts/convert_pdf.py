@@ -6,10 +6,11 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
+import pymupdf
 import pymupdf4llm
-from PIL import Image
 
 
 PARTS = [
@@ -57,33 +58,268 @@ CHAPTERS = [
 ]
 
 PART_DIVIDER_PAGES = {35, 86, 128, 198, 233}
+IMAGE_REFERENCE = re.compile(r"!\[\]\(([^)]+\.png)\)")
+FIGURE_CAPTION = re.compile(r"^图\s*(\d+)\s*[.．]\s*(\d+)")
+PICTURE_TEXT = re.compile(
+    r"(?P<image>!\[\]\((?P<path>[^)]+\.png)\))\s*"
+    r"<!-- Start of picture text -->(?P<text>.*?)<!-- End of picture text -->",
+    flags=re.DOTALL,
+)
+VECTOR_CAPTION_GAP = 42
+VECTOR_HORIZONTAL_MARGIN = 8
+VECTOR_VERTICAL_MARGIN = 6
 
 
-def image_is_noise(path: Path) -> bool:
-    with Image.open(path) as image:
-        width, height = image.size
-    if height <= 70 and width >= 700:
+@dataclass(frozen=True)
+class FigureFallback:
+    figure: str
+    caption: str
+    name: str
+    source_images: frozenset[str]
+
+
+def is_page_chrome_text(text: str) -> bool:
+    compact = re.sub(r"<[^>]+>|\s+", "", text)
+    if "系统架构设计师考试32小时通关" in compact:
         return True
-    if width <= 230 and height <= 150:
+    if re.fullmatch(r"(?:第)?\d+小时(?:第)?|小时\d+第", compact):
         return True
-    if width / max(height, 1) >= 9:
-        return True
-    return False
+    return len(compact) <= 32 and bool(re.fullmatch(r".*第\d+小时", compact))
 
 
-def clean_markdown(markdown: str, chapter: int, title: str, image_dir: Path) -> str:
+def picture_caption(text: str) -> str | None:
+    plain = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    match = re.search(r"图\s*\d+\s*[.．]\s*\d+.*", plain)
+    return match.group(0).strip() if match else None
+
+
+def clean_picture_text(markdown: str) -> tuple[str, set[str]]:
+    chrome_names: set[str] = set()
+
+    def replace(match: re.Match[str]) -> str:
+        image = match.group("image")
+        if is_page_chrome_text(match.group("text")):
+            chrome_names.add(Path(match.group("path")).name)
+            return ""
+        caption = picture_caption(match.group("text"))
+        return f"{image}\n\n{caption}\n" if caption else image
+
+    markdown = PICTURE_TEXT.sub(replace, markdown)
     markdown = re.sub(
         r"<!-- Start of picture text -->.*?<!-- End of picture text -->",
         "",
         markdown,
         flags=re.DOTALL,
     )
+    return markdown, chrome_names
+
+
+def markdown_figure_captions(markdown: str) -> set[str]:
+    captions = set()
+    for line in markdown.splitlines():
+        match = FIGURE_CAPTION.match(line.lstrip("# ").strip())
+        if match:
+            captions.add(f"{match.group(1)}.{match.group(2)}")
+    return captions
+
+
+def source_picture_boxes(
+    pdf_path: Path, pages: list[int]
+) -> dict[int, list[tuple[int, pymupdf.Rect]]]:
+    """Map pymupdf4llm's generated image names back to their source bounds."""
+    chunks = pymupdf4llm.to_markdown(
+        str(pdf_path), pages=pages, page_chunks=True, write_images=False
+    )
+    boxes: dict[int, list[tuple[int, pymupdf.Rect]]] = {}
+    for chunk in chunks:
+        page_number = chunk["metadata"]["page_number"]
+        boxes[page_number] = [
+            (box["index"], pymupdf.Rect(box["bbox"]))
+            for box in chunk["page_boxes"]
+            if box["class"] == "picture"
+        ]
+    return boxes
+
+
+def figure_fallbacks(
+    pdf_path: Path,
+    pages: list[int],
+    image_dir: Path,
+    existing_captions: set[str],
+    picture_boxes: dict[int, list[tuple[int, pymupdf.Rect]]],
+) -> dict[str, FigureFallback]:
+    """Render vector figures and figures whose caption was omitted by extraction."""
+    fallbacks: dict[str, FigureFallback] = {}
+    document = pymupdf.open(pdf_path)
+    try:
+        for page_number in pages:
+            page = document[page_number]
+            paths = [
+                path
+                for path in page.get_drawings()
+                if path["rect"] in page.rect
+                and path["rect"].width < page.rect.width * 0.9
+                and path["rect"].height < page.rect.height * 0.65
+                and (path["rect"].width > 3 or path["rect"].height > 3)
+            ]
+            clusters = [
+                rect
+                for rect in page.cluster_drawings(
+                    drawings=paths, x_tolerance=20, y_tolerance=20
+                )
+                if rect.width >= 30 and rect.height >= 30
+            ]
+            image_rects = [
+                pymupdf.Rect(info["bbox"])
+                for info in page.get_image_info()
+                if info["bbox"][2] - info["bbox"][0] < page.rect.width * 0.75
+                and info["bbox"][3] - info["bbox"][1] < page.rect.height * 0.65
+            ]
+            graphics = [(rect, True) for rect in clusters] + [
+                (rect, False) for rect in image_rects
+            ]
+
+            for block in page.get_text("dict")["blocks"]:
+                if block["type"] != 0:
+                    continue
+                for line in block["lines"]:
+                    text = "".join(span["text"] for span in line["spans"]).strip()
+                    match = FIGURE_CAPTION.match(text)
+                    if not match:
+                        continue
+
+                    figure = f"{match.group(1)}.{match.group(2)}"
+                    caption = pymupdf.Rect(line["bbox"])
+                    candidates = [
+                        (rect, is_vector)
+                        for rect, is_vector in graphics
+                        if 0 <= caption.y0 - rect.y1 <= VECTOR_CAPTION_GAP
+                        and rect.x1 >= caption.x0 - 64
+                        and rect.x0 <= caption.x1 + 64
+                    ]
+                    if not candidates or figure in fallbacks:
+                        continue
+
+                    graphic, is_vector = min(
+                        candidates,
+                        key=lambda item: (
+                            caption.y0 - item[0].y1,
+                            abs(item[0].x0 + item[0].x1 - caption.x0 - caption.x1),
+                            not item[1],
+                        ),
+                    )
+                    if not is_vector and figure in existing_captions:
+                        continue
+
+                    changed = True
+                    while changed:
+                        changed = False
+                        nearby = graphic + (-32, -32, 32, 32)
+                        for image_rect in image_rects:
+                            if (
+                                image_rect.y1 > caption.y0 - 4
+                                or image_rect.y0 < graphic.y0 - 12
+                                or not image_rect.intersects(nearby)
+                            ):
+                                continue
+                            merged = graphic | image_rect
+                            if merged != graphic:
+                                graphic = merged
+                                changed = True
+
+                    clip = pymupdf.Rect(
+                        graphic.x0 - VECTOR_HORIZONTAL_MARGIN,
+                        graphic.y0 - VECTOR_VERTICAL_MARGIN,
+                        graphic.x1 + VECTOR_HORIZONTAL_MARGIN,
+                        min(graphic.y1 + 4, caption.y0 - 2),
+                    )
+                    clip &= page.rect
+                    name = f"{pdf_path.name}-{page.number + 1:04d}-vector-{figure.replace('.', '-')}.png"
+                    page.get_pixmap(clip=clip, dpi=160, alpha=False).save(image_dir / name)
+                    source_images = frozenset(
+                        f"{pdf_path.name}-{page.number + 1:04d}-{index:02d}.png"
+                        for index, image_box in picture_boxes.get(page.number + 1, [])
+                        if clip.contains(image_box)
+                    )
+                    fallbacks[figure] = FigureFallback(
+                        figure, text, name, source_images
+                    )
+    finally:
+        document.close()
+    return fallbacks
+
+
+def insert_figure_fallbacks(
+    markdown: str, fallbacks: dict[str, FigureFallback]
+) -> tuple[str, set[str], set[str]]:
+    """Replace image fragments, or insert a complete figure after its reference."""
+    replaced_names: set[str] = set()
+    used_fallbacks: set[str] = set()
+    for fallback in fallbacks.values():
+        chapter, number = fallback.figure.split(".")
+        caption = re.compile(
+            rf"(?m)^(?:#{{1,6}}\s*)?图\s*{chapter}\s*[.．]\s*{number}(?=\s|$|[^\d]).*$"
+        ).search(markdown)
+        if caption:
+            references = list(IMAGE_REFERENCE.finditer(markdown, 0, caption.start()))
+            image_group = []
+            cursor = caption.start()
+            for reference in reversed(references):
+                if markdown[reference.end() : cursor].strip():
+                    break
+                image_group.append(reference)
+                cursor = reference.start()
+
+            if image_group:
+                first = image_group[-1]
+                start = first.start()
+                replaced_names.update(Path(reference.group(1)).name for reference in image_group)
+            else:
+                start = caption.start()
+
+            markdown = markdown[:start] + f"![]({fallback.name})\n\n" + markdown[caption.start() :]
+            replaced_names.update(fallback.source_images)
+            used_fallbacks.add(fallback.name)
+            continue
+
+        reference = re.compile(
+            rf"(?m)^.*?图\s*{chapter}\s*[.．]\s*{number}(?=\s|$|[^\d]).*$"
+        ).search(markdown)
+        if reference:
+            image_group = []
+            cursor = reference.end()
+            for image in IMAGE_REFERENCE.finditer(markdown, cursor):
+                if markdown[cursor : image.start()].strip():
+                    break
+                image_group.append(image)
+                cursor = image.end()
+            replaced_names.update(Path(image.group(1)).name for image in image_group)
+            insertion = f"\n\n![]({fallback.name})\n\n{fallback.caption}\n"
+            markdown = markdown[: reference.end()] + insertion + markdown[cursor:]
+            replaced_names.update(fallback.source_images)
+            used_fallbacks.add(fallback.name)
+    return markdown, replaced_names, used_fallbacks
+
+
+def clean_markdown(
+    markdown: str,
+    chapter: int,
+    title: str,
+    image_dir: Path,
+    fallbacks: dict[str, FigureFallback],
+    chrome_names: set[str],
+) -> str:
     markdown = markdown.replace("<u>", "").replace("</u>", "")
     markdown = markdown.replace("<<", "&lt;&lt;").replace(">>", "&gt;&gt;")
+    markdown = re.sub(r"^\*\*\d{1,3}\*\*\s*$", "", markdown, flags=re.MULTILINE)
+    markdown, replaced_names, used_fallbacks = insert_figure_fallbacks(markdown, fallbacks)
 
-    noise_names = set()
+    noise_names = chrome_names | replaced_names | {
+        fallback.name for fallback in fallbacks.values() if fallback.name not in used_fallbacks
+    }
     for image in image_dir.glob("*.png"):
-        if image_is_noise(image):
+        if image.name in noise_names:
             noise_names.add(image.name)
             image.unlink()
 
@@ -93,9 +329,8 @@ def clean_markdown(markdown: str, chapter: int, title: str, image_dir: Path) -> 
             return ""
         return f"![](/images/ch{chapter:02d}/{name})"
 
-    markdown = re.sub(r"!\[\]\(([^)]+\.png)\)", rewrite_image, markdown)
+    markdown = IMAGE_REFERENCE.sub(rewrite_image, markdown)
     markdown = re.sub(r"^# .*?$", f"# 第 {chapter} 小时 {title}", markdown, count=1, flags=re.MULTILINE)
-    markdown = re.sub(r"^\*\*\d{1,3}\*\*\s*$", "", markdown, flags=re.MULTILINE)
     markdown = re.sub(
         r"^\s*[-*]\s+((?:（\d+）|\d+．))",
         r"\1",
@@ -103,6 +338,7 @@ def clean_markdown(markdown: str, chapter: int, title: str, image_dir: Path) -> 
         flags=re.MULTILINE,
     )
     markdown = re.sub(r"<br>第\s*\d+\s*小时", "", markdown)
+    markdown = re.sub(r"[ \t]+$", "", markdown, flags=re.MULTILINE)
     markdown = re.sub(r"\n{3,}", "\n\n", markdown)
     markdown = markdown.strip()
 
@@ -145,16 +381,28 @@ def convert(pdf_path: Path, project_dir: Path) -> None:
         image_dir.mkdir(parents=True)
 
         print(f"[{number:02d}/32] PDF pages {start_page}-{end_page}: {title}", flush=True)
+        pages = list(range(start_page - 1, end_page))
         markdown = pymupdf4llm.to_markdown(
             str(pdf_path),
-            pages=list(range(start_page - 1, end_page)),
+            pages=pages,
             write_images=True,
             image_path=str(image_dir),
             image_format="png",
             dpi=160,
             page_chunks=False,
         )
-        cleaned = clean_markdown(markdown, number, title, image_dir)
+        markdown, chrome_names = clean_picture_text(markdown)
+        picture_boxes = source_picture_boxes(pdf_path, pages)
+        fallbacks = figure_fallbacks(
+            pdf_path,
+            pages,
+            image_dir,
+            markdown_figure_captions(markdown),
+            picture_boxes,
+        )
+        cleaned = clean_markdown(
+            markdown, number, title, image_dir, fallbacks, chrome_names
+        )
         (chapters_dir / f"{number:02d}.md").write_text(cleaned, encoding="utf-8")
 
     write_contents(docs_dir)
