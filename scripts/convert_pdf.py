@@ -227,8 +227,11 @@ def figure_fallbacks(
                     if not candidates or figure in fallbacks:
                         continue
 
+                    vector_candidates = [
+                        candidate for candidate in candidates if candidate[1]
+                    ]
                     graphic, is_vector = min(
-                        candidates,
+                        vector_candidates or candidates,
                         key=lambda item: (
                             caption.y0 - item[0].y1,
                             abs(item[0].x0 + item[0].x1 - caption.x0 - caption.x1),
