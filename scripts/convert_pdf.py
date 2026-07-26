@@ -70,6 +70,54 @@ VECTOR_CAPTION_GAP = 42
 VECTOR_HORIZONTAL_MARGIN = 8
 VECTOR_VERTICAL_MARGIN = 6
 
+CJK_CHAR = r"[㐀-䶿一-鿿、-〿＀-ｅ·—…“”‘’]"
+CJK_IDEOGRAPH = r"[㐀-䶿一-鿿]"
+LATIN = r"[A-Za-z0-9]"
+TERMINAL_CHARS = set("。！？；：….!?:;》】」』”’\"*`")
+BULLET = re.compile(r"^\s*[-*]\s+")
+NUMBERED_ITEM = re.compile(
+    r"^(?:（\d+）|（[a-z]）|\d+．|\d+）|\d{1,2}[.．]（|[a-z]\.[ \t]|[A-Da-d]．"
+    r"|解析：|答案：|试题解析|<mark>参考答案：</mark>|注：)"
+)
+INLINE_SPLITS = [
+    re.compile(r"(?<=[。！？；…])[ \t]+(?=（\d+）|（[a-z]）|\d+．|\d+）|[a-z]\.[ \t])"),
+    re.compile(r"(?<=[^\s\-*#])[ \t]+(?=（\d+）[A-D]．)"),
+    re.compile(r"(?<=[^\s\-*#])[ \t]+(?=解析：|答案：|试题解析|<mark>参考答案：</mark>|【问题)"),
+]
+CHROME_HEADING = re.compile(r"^#{2,6}\s*第\s*\d+\s*小时.*$")
+HEADING_ANSWER = re.compile(r"^#{1,6}\s+((?:<mark>参考答案：</mark>|答案：|解析：).*)$")
+ANSWER_LINE = re.compile(r"^(?:\*\*)?(?:<mark>参考答案：</mark>|答案：)")
+TEST_HEADING = re.compile(r"^(#{1,6}\s*)([一二三四五六七八九十])试题", re.MULTILINE)
+DEMOTE_HEADING = re.compile(r"^#{2,6}\s+(.+?)\s*$")
+DEMOTE_KEEP = re.compile(r"^(?:【|试题[一二三四五六七八九十]|\d+\.\d+)")
+CAPTION_LINE = re.compile(r"^(?:图|表)\s*\d+\s*[.．]\s*\d+")
+ITEM_HEADING = re.compile(r"^\d+．[^。，；：]{1,30}$")
+
+CORRECTIONS = [
+    ("多个一一用例中共用组相同的动作时", "多个用例中共用一组相同的动作时"),
+    ("抽出来作为个独立的子用例", "抽出来作为一个独立的子用例"),
+    ("供多个基用一例所共享", "供多个基用例所共享"),
+    ("基用例是个完整的用例", "基用例是一个完整的用例"),
+    ("也一可以完成个完整的功能", "也可以完成一个完整的功能"),
+    ("每一一个阶段工作完成后", "每一个阶段工作完成后"),
+    ("需求难以次确定", "需求难以一次确定"),
+    ("一第三十一条两个或者两个以上的商标注册申请人，在同种商品", "第三十一条 两个或者两个以上的商标注册申请人，在同一种商品"),
+    ("以相同或一者近似的商标", "以相同或者近似的商标"),
+    ("；同天申请的", "；同一天申请的"),
+    ("。一第三人明知", "。\n\n第三人明知"),
+    ("实施本条第款所列违法行为", "实施本条第一款所列违法行为"),
+    (
+        "中介者使用的各对象不需要显式地相互调\n\n<mark>参考答案：</mark> （56）B\n\n- 用，从而使其耦合松散。可以看出该模式最符合需求。\n\n- 网络故障需按照协议层次",
+        "中介者使用的各对象不需要显式地相互调用，从而使其耦合松散。可以看出该模式最符合需求。\n\n<mark>参考答案：</mark> （56）B\n\n网络故障需按照协议层次",
+    ),
+    ("非授权的权利或特权。\n\n如，攻击者通过各种攻击手段", "非授权的权利或特权。\n\n例如，攻击者通过各种攻击手段"),
+    ("挑战。 GENESYS 架构主要提供", "GENESYS 架构主要提供"),
+    (
+        "冲区，所以只能把这两步作为流水线的一个段。",
+        "试题解析 本题可视为对流水线题型的考查。当采用单缓冲区时，由于将盘块读入缓冲区与将数据从缓冲区转到用户区，都要用到同一个缓冲区，所以只能把这两步作为流水线的一个段。",
+    ),
+]
+
 
 @dataclass(frozen=True)
 class FigureFallback:
@@ -331,6 +379,136 @@ def insert_figure_fallbacks(
     return markdown, replaced_names, used_fallbacks
 
 
+def demote_heading(line: str) -> str:
+    match = DEMOTE_HEADING.match(line)
+    if not match:
+        return line
+    text = match.group(1)
+    if DEMOTE_KEEP.match(text):
+        return line
+    if text.endswith(("。", "，", "、", "；", "：", "？", "！", ".", ",", ";", ":")) or len(text) > 18:
+        return text
+    return line
+
+
+def end_terminal(text: str) -> bool:
+    return bool(text) and text[-1] in TERMINAL_CHARS
+
+
+def option_join(tail: str, body: str) -> bool:
+    """Allow joining an option line only when letters run consecutively (A→B→C→D)."""
+    next_letter = re.match(r"^([A-D])．", body)
+    if not next_letter:
+        return False
+    letters = re.findall(r"([A-D])．", tail)
+    return bool(letters) and ord(next_letter.group(1)) == ord(letters[-1]) + 1
+
+
+def decide_join(tail: str, nxt: str) -> bool:
+    """Whether a paragraph/line continues the previous one (PDF wrap or page break)."""
+    if not tail or tail.startswith(("#", "|", "![")) or nxt.startswith(("#", "|", "![")):
+        return False
+    if end_terminal(tail) or CAPTION_LINE.match(tail) or ITEM_HEADING.match(tail):
+        return False
+    if ANSWER_LINE.match(tail) and re.search(r"[A-D0-9]\*{0,2}$", tail):
+        return False
+    if tail.startswith("【问题"):
+        return False
+    body = BULLET.sub("", nxt).strip()
+    if body.startswith("【"):
+        return False
+    if NUMBERED_ITEM.match(body):
+        return option_join(tail, body)
+    return True
+
+
+def join_lines(left: str, right: str) -> str:
+    right = BULLET.sub("", right).strip()
+    if not left:
+        return right
+    left_latin = bool(re.search(LATIN + "$", left))
+    right_latin = bool(re.match(LATIN, right))
+    left_cjk = bool(re.search(CJK_IDEOGRAPH + "$", left))
+    right_cjk = bool(re.match(CJK_IDEOGRAPH, right))
+    if (left_latin and right_latin) or (left_latin and right_cjk) or (left_cjk and right_latin):
+        return left + " " + right
+    return left + right
+
+
+def reflow_markdown(markdown: str) -> str:
+    """Repair PDF line-wrap artifacts: spurious bullets, missing breaks, split sentences."""
+    lines: list[str] = []
+    for raw in markdown.split("\n"):
+        line = raw.strip()
+        if line.startswith("|"):
+            lines.append(line)
+            continue
+        line = CHROME_HEADING.sub("", line)
+        line = HEADING_ANSWER.sub(r"**\1**", line)
+        line = demote_heading(line)
+        if re.fullmatch(r"#{1,6}", line):
+            line = ""
+        line = re.sub(r"[ \t]{2,}", " ", line)
+        for pattern in INLINE_SPLITS:
+            line = pattern.sub("\n\n", line)
+        lines.extend(line.split("\n"))
+
+    markdown = "\n".join(lines)
+    markdown = re.sub(rf"(?<={CJK_CHAR})[ \t]+(?={CJK_CHAR})", "", markdown)
+    markdown = TEST_HEADING.sub(r"\1试题\2", markdown)
+
+    stripped: list[str] = []
+    for line in markdown.split("\n"):
+        match = BULLET.match(line)
+        if match and NUMBERED_ITEM.match(line[match.end() :]):
+            line = line[match.end() :].strip()
+        stripped.append(line)
+
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in stripped:
+        if line:
+            current.append(line)
+        elif current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+
+    merged: list[str] = []
+    for block in blocks:
+        if block[0].startswith(("#", "|", "![")) or len(block) == 1:
+            merged.append("\n".join(block))
+            continue
+        text = block[0]
+        for line in block[1:]:
+            tail = text.rsplit("\n", 1)[-1]
+            if decide_join(tail, line):
+                text = join_lines(text, line)
+            else:
+                text += "\n\n" + line
+        merged.append(text)
+
+    result: list[str] = []
+    for block in merged:
+        if result and decide_join(result[-1].rsplit("\n", 1)[-1], block):
+            result[-1] = join_lines(result[-1], block)
+        else:
+            result.append(block)
+
+    for i, block in enumerate(result):
+        if BULLET.match(block):
+            prev_bullet = i > 0 and bool(BULLET.match(result[i - 1]))
+            next_bullet = i + 1 < len(result) and bool(BULLET.match(result[i + 1]))
+            if not (prev_bullet or next_bullet):
+                result[i] = BULLET.sub("", block)
+
+    text = "\n\n".join(result)
+    for old, new in CORRECTIONS:
+        text = text.replace(old, new)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def clean_markdown(
     markdown: str,
     chapter: int,
@@ -364,17 +542,9 @@ def clean_markdown(
         return f"![](/images/ch{chapter:02d}/{public_name})"
 
     markdown = IMAGE_REFERENCE.sub(rewrite_image, markdown)
-    markdown = re.sub(r"^# .*?$", f"# 第 {chapter} 小时 {title}", markdown, count=1, flags=re.MULTILINE)
-    markdown = re.sub(
-        r"^\s*[-*]\s+((?:（\d+）|\d+．))",
-        r"\1",
-        markdown,
-        flags=re.MULTILINE,
-    )
     markdown = re.sub(r"<br>第\s*\d+\s*小时", "", markdown)
-    markdown = re.sub(r"[ \t]+$", "", markdown, flags=re.MULTILINE)
-    markdown = re.sub(r"\n{3,}", "\n\n", markdown)
-    markdown = markdown.strip()
+    markdown = reflow_markdown(markdown)
+    markdown = re.sub(r"^# .*?$", f"# 第 {chapter} 小时 {title}", markdown, count=1, flags=re.MULTILINE)
 
     frontmatter = (
         "---\n"
